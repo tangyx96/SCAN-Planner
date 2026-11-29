@@ -98,8 +98,8 @@ scan_planner_node.cpp
     ├── 目标 / 路径 / 里程计订阅
     └── 定时器
         ├── SCANReplanFSM::execFSMCallback()
-        │   ├── getLocalTarget()
         │   └── callReboundReplan()
+        │       ├── getLocalTarget()
         │       └── SCANPlannerManager::reboundReplan()
         │           ├── PolynomialTraj 初值或旧轨迹续接
         │           ├── applyLinearZReference()
@@ -172,7 +172,9 @@ callReboundReplan
 
 `setStartStateFromOdomOrCurrentTraj()` 始终采用当前里程计位置作为起点，默认采用里程计速度和零加速度。若已有局部轨迹的起始时间、持续时间及当前执行时间满足有效性检查，则以该轨迹当前执行时刻的速度和加速度替换默认值；否则保留里程计边界。采用轨迹导数后，若水平速度与当前位置指向目标的方向点积为负，则将速度和加速度清零。该函数用于首次局部规划，也适用于切换航点或急停恢复等重新进入 `GEN_NEW_TRAJ` 的情形。
 
-`planFromCurrentTraj()` 将执行时间裁剪至当前局部轨迹的时间区间，并据此提取起始状态。在 `REFERENCE_PATH` 模式下，位置、速度和加速度均取自该轨迹；在 RViz 单点目标等非参考路径模式下，位置取自当前里程计，速度和加速度取自该轨迹，水平速度背离目标时将速度和加速度清零。非参考路径模式随后刷新全局参考轨迹，完成目标占据调整后再生成局部轨迹。
+`planFromCurrentTraj()` 将执行时间裁剪至当前局部轨迹的时间区间。在 `REFERENCE_PATH` 模式下，起始位置、速度和加速度均取自该轨迹，局部目标继续沿已有的全局参考轨迹选取。在 RViz 单点目标等非参考路径模式下，起始位置取自当前里程计，速度和加速度取自局部轨迹。若水平速度背离目标，则将速度和加速度清零。
+
+单点目标模式只接收终点。`planFromCurrentTraj()` 根据本次规划的起始状态重新生成通往当前目标的多项式参考轨迹，使局部目标随机器人位置更新。检查并按需调整全局终点后，`callReboundReplan()` 沿新参考轨迹选取局部目标，并根据局部地图生成避障轨迹。
 
 非参考路径模式下，两个入口在旧轨迹有效时采用相同的起始状态选取规则，但仅 `setStartStateFromOdomOrCurrentTraj()` 提供旧轨迹有效性检查及里程计回退处理。
 
@@ -180,9 +182,11 @@ callReboundReplan
 
 #### 局部轨迹初值与失败重试
 
-`GEN_NEW_TRAJ` 首次进入时，`flag_random_poly_init` 为 `false`，规划器根据起始状态和局部目标状态生成单段五次多项式初始轨迹。多项式轨迹经采样后，结合端点导数条件参数化为 B 样条，得到初始控制点。该阶段不施加碰撞约束，轨迹安全性与动力学可行性由后续绕障搜索、B 样条优化及检查流程处理。
+`GEN_NEW_TRAJ` 首次进入时，`flag_random_poly_init` 为 `false`，规划器根据起始状态和局部目标状态生成单段五次多项式。若相邻采样点间距过大或采样点不足 7 个，`reboundReplan()` 会缩小时间步长并重新采样。
 
 若 `reboundReplan()` 未能得到可行轨迹，状态机再次进入 `GEN_NEW_TRAJ`，并将 `flag_random_poly_init` 设为 `true`。规划器在起点与局部目标的中点附近加入随机偏移点，生成 minimum-snap 初始轨迹，以不同初值重新求解。
+
+执行期重规划也可续接旧局部轨迹。规划器截取尚未执行的部分，必要时用五次多项式接向新局部目标，再按累计路程重新采样。两种方式都将采样点与端点导数用于拟合 B 样条。拟合得到的控制点作为优化初值，碰撞检测与绕障搜索在拟合之后进行。
 
 #### 目标占据调整与实时安全处理
 

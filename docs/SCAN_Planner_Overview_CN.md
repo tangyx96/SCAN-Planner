@@ -280,7 +280,9 @@ z(\mathbf x_{xy})=z^{\mathrm{in}}+
 \beta(\mathbf x_{xy})(z^{\mathrm{out}}-z^{\mathrm{in}}).
 $$
 
-因此，搜索状态主要由二维网格坐标决定，$z$ 坐标由上述插值关系给出。当前代码在 `AStar::AstarSearch()` 中仅枚举 $dx,dy\in\{-1,0,1\}$ 的八邻域，并通过 `interpolateZIndexOnSearchPlane()` 计算邻居的高度索引，构成论文所述的 projected A*。
+投影比例限制在 $[0,1]$。候选点的水平投影落在入口之前时，插值高度等于入口高度。投影越过出口时，插值高度等于出口高度。
+
+`AStar::AstarSearch()` 只扩展水平八邻域，并通过 `interpolateZIndexOnSearchPlane()` 将插值高度转换为栅格索引。当前实现对相对搜索窗口中心的高度偏移加 $0.5$ 后向零截断。低于窗口中心的端点高度由此可能在重新量化时向上偏一格。
 
 邻居方向同时确定碰撞检查航向：
 
@@ -366,17 +368,13 @@ J_f=\sum_kF(\|\mathbf V_k\|,v_m)
 +\sum_kF(\|\mathbf A_k\|,a_m).
 $$
 
-代码中的 `calcFeasibilityCost()` 按各坐标轴对超限速度和加速度计算代价与梯度。优化后，`UniformBspline::checkFeasibility()` 还会进行一次显式检查；若仍不满足限制，`SCANPlannerManager::refineTrajAlgo()` 通过调整时间分配并再次优化提高可行性。
+代码中的 `calcFeasibilityCost()` 按各坐标轴对超限速度和加速度计算代价与梯度。优化后，`UniformBspline::checkFeasibility()` 检查速度和加速度控制点的各轴分量。若超限，`SCANPlannerManager::refineTrajAlgo()` 按建议比例延长轨迹时间并重新优化。最终候选轨迹由 `checkDynamicFeasibility()` 按时间采样，检查各采样时刻的速度和加速度向量范数，通过后方可保存为局部轨迹。
 
 ### 7.4 垂向变化抑制
 
-论文强调在优化更新中抑制 $z$ 方向形变，使避障主要发生于水平面。当前仓库可直接确认的实现包括：
+初始 B 样条的高度由局部起点和局部目标的高度参考拟合得到。投影 A* 使用碰撞段入口和出口的高度构造搜索面，其三维路径用于生成回弹方向。
 
-1. 初始路径的 `applyLinearZReference()` 高度正则化；
-2. projected A* 将搜索限制在端点高度插值曲面；
-3. 碰撞引导方向由该投影路径产生。
-
-这些机制共同限制了不必要的垂向绕障。评价代码时，应将其理解为贯穿初始化、搜索和优化引导的结构性约束，而非单一函数中的独立“z 梯度开关”。
+`combineCostRebound()` 和 `combineCostRefine()` 均将控制点的 $z$ 方向梯度清零，使迭代中的位移调整沿水平方向进行。若触发时间重分配，重新采样和拟合仍可能改变控制点高度。碰撞复查使用候选轨迹的三维采样位置。
 
 ---
 

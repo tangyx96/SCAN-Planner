@@ -672,10 +672,11 @@ namespace scan_planner
 
   void SCANReplanFSM::execFSMCallback(const ros::TimerEvent &e)
   {
-    // 状态机主循环：在 INIT、等待目标、生成轨迹、执行、重规划和紧急停止
-    // 之间切换。每次回调只推进当前状态，避免规划流程阻塞 ROS 回调线程。
+    // 状态机定时器的名义周期为 10 ms。每次回调处理当前状态，规划状态下
+    // 同步求解，因此求解耗时会影响实际回调间隔。控制器冻结执行时先修正轨迹时间。
     updateLocalTrajTimeFreeze();
 
+    // 每 100 次回调输出一次当前状态及输入就绪情况。
     static int fsm_num = 0;
     fsm_num++;
     if (fsm_num == 100)
@@ -692,6 +693,7 @@ namespace scan_planner
     {
     case INIT:
     {
+      // 收到里程计且任务已触发后，进入等待目标状态。
       if (!have_odom_)
       {
         return;
@@ -706,6 +708,7 @@ namespace scan_planner
 
     case WAIT_TARGET:
     {
+      // 目标处理流程置位 have_target_ 后，下次回调开始生成局部轨迹。
       if (!have_target_)
         return;
       else
@@ -717,12 +720,15 @@ namespace scan_planner
 
     case GEN_NEW_TRAJ:
     {
+      // 用里程计位置确定起点。旧轨迹有效时可沿用其速度和加速度。
       setStartStateFromOdomOrCurrentTraj();
 
       // Eigen::Vector3d rot_x = odom_orient_.toRotationMatrix().block(0, 0, 3, 1);
       // start_yaw_(0)         = atan2(rot_x(1), rot_x(0));
       // start_yaw_(1) = start_yaw_(2) = 0.0;
 
+      // 本状态始终使用多项式初值。第一次尝试采用单段五次多项式，
+      // 失败后重入同一状态，改用带随机中间点的多项式初值。
       bool flag_random_poly_init;
       if (timesOfConsecutiveStateCalls().first == 1)
         flag_random_poly_init = false;
@@ -733,6 +739,7 @@ namespace scan_planner
       if (success)
       {
 
+        // 规划成功后清除连续失败计数，并允许下一次急停发布停止轨迹。
         replan_fail_count_ = 0;
         changeFSMExecState(EXEC_TRAJ, "FSM");
         flag_escape_emergency_ = true;
@@ -748,6 +755,8 @@ namespace scan_planner
     case REPLAN_TRAJ:
     {
 
+      // 根据当前执行进度建立新轨迹边界。planFromCurrentTraj() 可在内部
+      // 切换初值重试，全部尝试失败时才在这里累计一次失败。
       if (planFromCurrentTraj())
       {
         replan_fail_count_ = 0;
@@ -765,6 +774,8 @@ namespace scan_planner
     case EXEC_TRAJ:
     {
       /* determine if need to replan */
+      // 用起始时间计算局部轨迹的已执行时长，并取该时刻的参考位置。
+      // 后续常规重规划的距离阈值均以这个参考位置为准。
       LocalTrajData *info = &planner_manager_->local_data_;
       ros::Time time_now = ros::Time::now();
       double t_cur = (time_now - info->start_time_).toSec();
@@ -772,6 +783,8 @@ namespace scan_planner
 
       Eigen::Vector3d pos = info->position_traj_.evaluateDeBoorT(t_cur);
 
+      // 航点序列模式下，实测位置距当前目标小于 0.5 m 且还有下一个航点时，
+      // 提前切换航点。全局参考生成失败时记录失败，随后仍进入 GEN_NEW_TRAJ。
       if (isWaypointSequenceMode() &&
           current_wp_ + 1 < (int)active_waypoints_.size() &&
           (end_pt_ - odom_pos_).norm() < 0.5)
@@ -788,6 +801,8 @@ namespace scan_planner
       }
 
       /* && (end_pt_ - pos).norm() < 0.5 */
+      // 当前局部轨迹进入最后 10 ms 时，若还有后续航点则切换到该航点，
+      // 否则清除当前目标标志并回到 WAIT_TARGET。
       if (t_cur > info->duration_ - 1e-2)
       {
         if (isWaypointSequenceMode() && current_wp_ + 1 < (int)active_waypoints_.size())
@@ -816,16 +831,19 @@ namespace scan_planner
       }
       else if ((end_pt_ - pos).norm() < no_replan_thresh_)
       {
+        // 参考位置已接近任务终点，继续执行现有轨迹。
         // cout << "near end" << endl;
         return;
       }
       else if ((info->start_pos_ - pos).norm() < replan_thresh_)
       {
+        // 从本段轨迹起点出发的直线位移仍小于阈值，暂缓滚动重规划。
         // cout << "near start" << endl;
         return;
       }
       else
       {
+        // 已达到重规划距离且距任务终点仍较远，下一轮回调更新局部轨迹。
         changeFSMExecState(REPLAN_TRAJ, "FSM");
       }
       break;
@@ -834,12 +852,16 @@ namespace scan_planner
     case EMERGENCY_STOP:
     {
 
+      // 停止标志置位时，在里程计位置发布静止轨迹。本轮结束后清除标志，
+      // 后续回调根据实测速度和故障恢复配置决定是否退出急停。
       if (flag_escape_emergency_) // Avoiding repeated calls
       {
         callEmergencyStop(odom_pos_);
       }
       else
       {
+        // 启用故障恢复且速度低于 0.1 m/s 时，按停止原因选择恢复路径。
+        // 允许续任务时重新生成轨迹，连续失败要求停留时清除目标和触发标志。
         if (enable_fail_safe_ && !need_hover_stop_ && odom_vel_.norm() < 0.1)
           changeFSMExecState(GEN_NEW_TRAJ, "FSM");
         else if (enable_fail_safe_ && need_hover_stop_ && odom_vel_.norm() < 0.1)
@@ -857,6 +879,8 @@ namespace scan_planner
     }
     }
 
+    // 执行到公共收尾时检查失败计数，达到阈值则安排急停，再发布诊断消息。
+    // 分支中提前 return 时，本轮跳过这两步。
     finishProcess();
 
     data_disp_.header.stamp = ros::Time::now();
@@ -880,6 +904,7 @@ namespace scan_planner
   {
     // 从当前执行时刻重建规划边界。参考路径模式沿当前 B 样条续接，
     // 目标点模式则先刷新到目标的全局参考轨迹，再生成新的局部轨迹。
+    // 根据旧局部轨迹的起始时间计算执行进度，并将取样时刻限制在轨迹时段内。
     LocalTrajData *info = &planner_manager_->local_data_;
     ros::Time time_now = ros::Time::now();
     double t_cur = (time_now - info->start_time_).toSec();
@@ -889,13 +914,18 @@ namespace scan_planner
 
     if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
     {
+      // 沿用已有的全局参考轨迹。从正在执行的 B 样条取出位置、速度和加速度，
+      // 作为新轨迹的起始条件，使两段轨迹在切换处尽量连续。
       start_pt_ = info->position_traj_.evaluateDeBoorT(t_cur);
       start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
       start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
+      // 首次尝试优先用旧局部轨迹的剩余段构造初值。若有新目标，或规划器
+      // 内部要求重新初始化，本次尝试也可直接使用单段五次多项式初值。
       bool success = callReboundReplan(false, false);
       if (!success)
       {
+        // 规划失败后先用单段五次多项式重试，再尝试带随机中间点的 minimum-snap 初值。
         success = callReboundReplan(true, false);
         if (!success)
         {
@@ -908,10 +938,14 @@ namespace scan_planner
       return true;
     }
 
+    // RViz 单点目标等非参考路径模式以实测位置为起点，并沿用旧轨迹的速度
+    // 和加速度作为起始边界。
     start_pt_ = odom_pos_;
     start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
     start_acc_ = info->acceleration_traj_.evaluateDeBoorT(t_cur);
 
+    // 水平目标方向明确时，若起始水平速度在目标方向上的投影为负，
+    // 则将速度和加速度清零，以免新轨迹延续背离目标的运动趋势。
     const Eigen::Vector2d to_goal = end_pt_.head<2>() - odom_pos_.head<2>();
     if (to_goal.norm() > 1e-3 && start_vel_.head<2>().dot(to_goal) < 0.0)
     {
@@ -919,6 +953,8 @@ namespace scan_planner
       start_acc_.setZero();
     }
 
+    // 从本次起始状态重新生成通往当前目标的多项式参考轨迹，指定全局终点
+    // 速度和加速度均为零。新的参考轨迹用于选取局部目标。
     if (!planner_manager_->planGlobalTraj(
             start_pt_,
             start_vel_,
@@ -931,9 +967,13 @@ namespace scan_planner
       return false;
     }
 
+    // 若全局终点被占据，则沿参考轨迹向前段回退，选取空闲点作为新终点。
+    // 找不到空闲点时，本次重规划在局部优化前结束。
     if (!adjustGlobalTargetIfOccupied())
       return false;
 
+    // 沿更新后的全局参考选取局部目标并执行局部规划。首次使用单段五次
+    // 多项式初值，失败后沿用同一全局参考，改用随机初值重试。
     bool success = callReboundReplan(true, false);
     if (!success)
     {
@@ -1042,10 +1082,16 @@ namespace scan_planner
     // 获取有限视距局部目标，调用规划管理器完成一次 rebound 规划，
     // 成功后将 B 样条控制点和节点向量封装为 ROS 消息发布。
 
+    // 1. 调用方已设置起始位置、速度和加速度。每次尝试前重新选取
+    // 局部目标，将目标位置和速度作为本次优化的终端条件。
     getLocalTarget();
 
+    // 2. 新目标或调用方显式请求均会启用多项式初始化。规划器也可根据
+    // 首次调用或内部回退条件启用该方式。进入多项式分支后，
+    // flag_randomPolyTraj 决定采用单段五次多项式还是带随机中间点的 minimum-snap 初值。
     bool plan_success =
         planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+    // 本次尝试已消费新目标标志，无论成功与否均复位。重试时由调用方指定初始化方式。
     have_new_target_ = false;
 
     cout << "final_plan_success=" << plan_success << endl;
@@ -1053,6 +1099,8 @@ namespace scan_planner
     if (plan_success)
     {
 
+      // 3. 读取规划器保存的三次位置 B 样条，连同起始时间和轨迹编号一起发布。
+      // 控制器据此恢复轨迹，并按当前执行进度求值。
       auto info = &planner_manager_->local_data_;
 
       /* publish traj */
@@ -1061,6 +1109,7 @@ namespace scan_planner
       bspline.start_time = info->start_time_;
       bspline.traj_id = info->traj_id_;
 
+      // 控制点矩阵的每一列对应一个三维控制点，按原顺序写入消息。
       Eigen::MatrixXd pos_pts = info->position_traj_.getControlPoint();
       bspline.pos_pts.reserve(pos_pts.cols());
       for (int i = 0; i < pos_pts.cols(); ++i)
@@ -1072,6 +1121,7 @@ namespace scan_planner
         bspline.pos_pts.push_back(pt);
       }
 
+      // 保留优化后 B 样条的完整节点向量，包括各节点之间的时间间隔。
       Eigen::VectorXd knots = info->position_traj_.getKnot();
       bspline.knots.reserve(knots.rows());
       for (int i = 0; i < knots.rows(); ++i)
@@ -1079,11 +1129,13 @@ namespace scan_planner
         bspline.knots.push_back(knots(i));
       }
 
+      // 将轨迹发送到 /planning/bspline 供控制器执行，并刷新 RViz 中的轨迹。
       bspline_pub_.publish(bspline);
 
       visualization_->displayOptimalTraj(info->position_traj_, 0);
     }
 
+    // 规划失败时跳过发布，由调用方根据返回值决定是否重试。
     return plan_success;
   }
 
@@ -1126,14 +1178,21 @@ namespace scan_planner
 
   void SCANReplanFSM::getLocalTarget()
   {
-    // 在全局参考轨迹上投影当前起点，并沿路线前进 planning_horizon 得到局部目标；
+    // 本函数在全局参考轨迹上投影当前起点，并沿路线前进 planning_horizon 得到局部目标；
     // 若目标被占据，则在参考轨迹附近寻找可用替代点。
+    // 选定的位置和速度分别写入 local_target_pt_ 和 local_target_vel_，
+    // 作为 reboundReplan() 的终端条件。
+
     const double max_vel = planner_manager_->pp_.max_vel_;
     const double max_acc = planner_manager_->pp_.max_acc_;
     const double duration = planner_manager_->global_data_.global_duration_;
+    // 按最大速度估算走完前视距离所需的时间，将其分成 20 份作为采样步长。
+    // 最大速度接近零时使用 0.01 s，步长也以 0.01 s 为下限。
     double t_step = max_vel > 1e-6 ? planning_horizon_ / 20.0 / max_vel : 0.01;
     t_step = std::max(t_step, 0.01);
 
+    // 1. 搜索与本次规划起点 start_pt_ 三维距离最近的参考采样点。
+    // t_proj 是该采样点在全局参考轨迹上的时间，用于确定前视搜索的起点。
     double t_proj = 0.0;
     double min_dist_to_start = 9999.0;
     for (double t = 0.0; t < duration; t += t_step)
@@ -1147,6 +1206,8 @@ namespace scan_planner
       }
     }
 
+    // 2. 从 t_proj 沿参考轨迹累加相邻采样点的间距，取累计距离首次达到
+    // planning_horizon_ 的采样点。若未达到前视距离，则使用全局终点及其时刻。
     double target_t = duration;
     double total_dist = 0.0;
     bool target_found = false;
@@ -1166,8 +1227,12 @@ namespace scan_planner
       }
       prev_pos = pos_t;
     }
+    // 记录占据检查前所选目标的参考时刻。替换目标后只更新本次使用的 target_t。
     planner_manager_->global_data_.last_progress_time_ = target_found ? target_t : duration;
 
+    // 3. 以里程计位置指向候选点的水平朝向估计航向，水平位移过小时沿用
+    // 里程计航向。按该航向检查双圆柱模型的前后两个圆柱中心。
+    // 查询结果为 0 时接受候选点。占据或超出地图范围均触发替代搜索。
     auto targetOccupancy = [&](const Eigen::Vector3d &pt) {
       return planner_manager_->grid_map_->getInflateOccupancy(pt, estimateYawFromSegment(odom_pos_, pt));
     };
@@ -1177,6 +1242,8 @@ namespace scan_planner
       bool found_free_target = false;
       double adjusted_t = target_t;
 
+      // 按相对 target_t 的时间偏移逐步扩大搜索范围。同一偏移量先查前方，
+      // 再查后方。搜索限制在 t_proj 到全局参考轨迹终点之间。
       for (double dt = 0.0; dt <= planner_manager_->global_data_.global_duration_; dt += t_step)
       {
         double t_forward = target_t + dt;
@@ -1213,10 +1280,14 @@ namespace scan_planner
       }
       else
       {
+        // 保留原候选点和时刻，由后续局部规划判断能否生成可行轨迹。
         ROS_WARN_THROTTLE(1.0, "Local target in collision and no nearby collision-free target was found.");
       }
     }
 
+    // 4. 用最大速度下的估算制动距离 v_max² / (2 a_max) 判断是否给定零终速。
+    // 比较量是局部目标到全局终点的直线距离。距离达到阈值时，使用所选时刻
+    // 的参考速度，并在保持方向的同时将速度大小限制在 max_vel 以内。
     if ((end_pt_ - local_target_pt_).norm() < (max_vel * max_vel) / (2 * max_acc))
     {
       // local_target_vel_ = (end_pt_ - init_pt_).normalized() * planner_manager_->pp_.max_vel_ * (( end_pt_ - local_target_pt_ ).norm() / ((planner_manager_->pp_.max_vel_*planner_manager_->pp_.max_vel_)/(2*planner_manager_->pp_.max_acc_)));
